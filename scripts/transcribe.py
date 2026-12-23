@@ -6,7 +6,7 @@
 需要:
     - 环境变量 DASHSCOPE_API_KEY：能调用 qwen-audio-3.1-asr-flash-filetrans 的阿里云百炼 API Key
     - ffmpeg / ffprobe
-    - Python 3.8+，只用标准库
+    - Python 3.8+，中文本地校时首次运行自动准备依赖
 
 流程: ffmpeg 转单声道 -> 上传到百炼临时存储 -> 提交异步转写任务 -> 轮询 -> 生成文件
 """
@@ -22,13 +22,19 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+from pathlib import Path
+
+if __package__:
+    from . import subtitle_timing as timing
+else:
+    import subtitle_timing as timing
 
 MODEL = "qwen-audio-3.1-asr-flash-filetrans"
 DEFAULT_BASE = "https://dashscope.aliyuncs.com"
 
 # 字幕规则（参考 Netflix 简体中文字幕规范，行宽按竖屏视频收窄）
 SRT_MAX_CHARS = 14     # 每条最多字数（单行）
-SRT_MIN_DUR = 0.833    # 每条最短显示秒数
+SRT_MIN_DUR = 0.4      # 短回应的目标最短显示秒数
 SRT_MAX_DUR = 7.0      # 每条最长显示秒数
 SRT_PAUSE_GAP = 0.8    # 词间停顿超过这个秒数就断条
 SRT_MAX_CPS = 9        # 阅读速度提示阈值（字/秒）
@@ -195,7 +201,7 @@ def srt_clean(text):
     return t.rstrip("、：: ").strip()
 
 
-def build_cues(sentences):
+def split_cues(sentences):
     """把句子拆成字幕条。优先在标点处断，其次在词边界断，不切开词。"""
     cues = []
     for s in sentences:
@@ -224,6 +230,14 @@ def build_cues(sentences):
         for w in words:
             tok = (w.get("text") or "") + (w.get("punctuation") or "")
             wb, we = w["begin_time"] / 1000, w["end_time"] / 1000
+            if len(srt_clean(tok)) > SRT_MAX_CHARS:
+                flush()
+                text = srt_clean(tok)
+                for i in range(0, len(text), SRT_MAX_CHARS):
+                    end = min(i + SRT_MAX_CHARS, len(text))
+                    cues.append([wb + (we - wb) * i / len(text),
+                                 wb + (we - wb) * end / len(text), text[i:end]])
+                continue
             if cur:
                 too_long = len(srt_clean(cur + tok)) > SRT_MAX_CHARS
                 too_slow = we - cb > SRT_MAX_DUR
@@ -240,20 +254,93 @@ def build_cues(sentences):
                 flush()
         flush()
 
-    # 时长修正：太短的向后延长（不压到下一条），太长的截断
-    for i, c in enumerate(cues):
-        nxt = cues[i + 1][0] if i + 1 < len(cues) else None
-        if c[1] - c[0] < SRT_MIN_DUR:
-            target = c[0] + SRT_MIN_DUR
-            c[1] = min(target, nxt) if nxt is not None else target
-        if c[1] - c[0] > SRT_MAX_DUR:
-            c[1] = c[0] + SRT_MAX_DUR
-        if nxt is not None and c[1] > nxt:
-            c[1] = nxt
+    return [timing.Cue(round(b * 1000), round(e * 1000), t) for b, e, t in cues]
+
+
+def build_cues(sentences):
+    """Compatibility entry point for callers with only a Qwen result."""
+    cues = split_cues(sentences)
+    duration = max((max(c.end, c.start + 400) for c in cues), default=0)
+    fitted, _ = timing.retime(cues, duration)
+    return [[c.start / 1000, c.end / 1000, c.text] for c in fitted]
+
+
+def read_srt(path):
+    def milliseconds(value):
+        h, m, s, ms = map(int, re.split("[:,.]", value))
+        return ((h * 60 + m) * 60 + s) * 1000 + ms
+
+    text = Path(path).read_text(encoding="utf-8-sig").strip()
+    stamp = r"(\d+:\d{2}:\d{2}[,.]\d{3})"
+    cues = []
+    for number, block in enumerate(re.split(r"\n\s*\n", text), 1):
+        lines = block.splitlines()
+        if lines and lines[0].strip().isdigit():
+            lines.pop(0)
+        if len(lines) < 2:
+            raise ValueError(f"第 {number} 条字幕缺少时间或文字")
+        match = re.fullmatch(stamp + r"\s*-->\s*" + stamp, lines[0].strip())
+        if not match:
+            raise ValueError(f"第 {number} 条字幕时间格式错误")
+        start, end = map(milliseconds, match.groups())
+        cues.append(timing.Cue(start, end, "\n".join(lines[1:])))
     return cues
 
 
-def write_outputs(result, outd, stem, title, src, dur, diarize):
+def write_srt(cues, dest, src, duration, local, strict=False):
+    if not cues:
+        raise ValueError("没有可导出的字幕")
+    events = []
+    if local and any(timing.is_chinese(c.text) for c in cues):
+        print("使用本地 Zipformer 对齐中文字幕 …", flush=True)
+        try:
+            if __package__:
+                from . import local_asr
+            else:
+                import local_asr
+            events, duration = local_asr.recognize(src)
+            if not events:
+                raise ValueError("未定位到中文语音")
+        except Exception as exc:
+            if strict:
+                raise RuntimeError(f"本地校时失败：{exc}") from exc
+            print(f"警告：本地校时失败，使用百炼时间并校正重叠：{exc}", file=sys.stderr)
+    elif strict:
+        raise ValueError("本地校时需要中文字幕")
+    settings = dict(min_ms=round(SRT_MIN_DUR * 1000), max_ms=round(SRT_MAX_DUR * 1000),
+                    cps=SRT_MAX_CPS)
+    try:
+        result, missing = timing.retime(cues, duration, events, **settings)
+    except ValueError as exc:
+        if strict or not events:
+            raise
+        print(f"警告：{exc}，使用百炼时间并校正重叠", file=sys.stderr)
+        events = []
+        result, missing = timing.retime(cues, duration, **settings)
+    if events:
+        print(f"本地校时完成：{len(result) - missing} 条获得声学定位，"
+              f"{missing} 条参考原时间排入单轨，请复核短回应与插话。")
+    else:
+        print("字幕使用百炼时间，已校正重叠。")
+    lines = []
+    fast = 0
+    for i, (begin, end, text) in enumerate(result, 1):
+        if len(text.replace(" ", "")) * 1000 > SRT_MAX_CPS * (end - begin):
+            fast += 1
+        lines.extend([str(i), f"{srt_time(begin / 1000)} --> {srt_time(end / 1000)}", text, ""])
+    dest = Path(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=dest.parent, delete=False) as tmp:
+        temp_path = Path(tmp.name)
+    try:
+        temp_path.write_text("\n".join(lines), encoding="utf-8")
+        os.replace(temp_path, dest)
+    finally:
+        temp_path.unlink(missing_ok=True)
+    return fast
+
+
+def write_outputs(result, outd, stem, title, src, dur, diarize, local=True):
     os.makedirs(outd, exist_ok=True)
     sents = get_sentences(result)
     if not sents:
@@ -299,15 +386,8 @@ def write_outputs(result, outd, stem, title, src, dur, diarize):
     with open(os.path.join(outd, f"{stem}-逐字稿.md"), "w", encoding="utf-8") as f:
         f.write("\n".join(md))
 
-    cues = build_cues(sents)
-    fast = 0
-    lines = []
-    for i, (b, e, t) in enumerate(cues, 1):
-        if e > b and len(t.replace(" ", "")) / (e - b) > SRT_MAX_CPS:
-            fast += 1
-        lines += [str(i), f"{srt_time(b)} --> {srt_time(e)}", t, ""]
-    with open(os.path.join(outd, f"{stem}.srt"), "w", encoding="utf-8") as f:
-        f.write("\n".join(lines))
+    cues = split_cues(sents)
+    fast = write_srt(cues, Path(outd) / f"{stem}.srt", src, round(dur * 1000), local)
 
     return {"sentences": len(sents), "chars": chars, "speakers": len(spk_ids),
             "cues": len(cues), "fast_cues": fast}
@@ -326,13 +406,16 @@ def main():
     ap.add_argument("--title", help="逐字稿标题，默认用文件名")
     ap.add_argument("--speakers", type=int, help="预估说话人数（2-100），不填由模型判断")
     ap.add_argument("--no-diarization", action="store_true", help="不区分说话人")
+    modes = ap.add_mutually_exclusive_group()
+    modes.add_argument("--no-local-align", action="store_true", help="只用百炼时间，校正重叠")
+    modes.add_argument("--retime-srt", metavar="SRT", help="仅本地校时已有中文字幕，无需上传或 API Key")
     ap.add_argument("--api-key", help="API Key，默认读环境变量 DASHSCOPE_API_KEY")
     ap.add_argument("--base-url", help="接口地址，默认读环境变量 DASHSCOPE_BASE_URL，再默认北京地域 " + DEFAULT_BASE)
     ap.add_argument("--max-wait", type=int, default=3600, help="最长等待秒数，默认 3600")
     a = ap.parse_args()
 
     key = a.api_key or os.environ.get("DASHSCOPE_API_KEY", "")
-    if not key:
+    if not key and not a.retime_srt:
         die(KEY_HELP.format(model=MODEL), code=2)
     base = (a.base_url or os.environ.get("DASHSCOPE_BASE_URL") or DEFAULT_BASE).rstrip("/")
 
@@ -347,6 +430,17 @@ def main():
         die(f"找不到文件：{src}")
     stem = os.path.splitext(os.path.basename(src))[0]
     outd = os.path.abspath(a.out or os.path.join(os.path.dirname(src), f"{stem}-转写"))
+    if a.retime_srt:
+        dest = Path(outd) / f"{stem}-本地校时.srt"
+        if dest.resolve() in (Path(a.retime_srt).resolve(), Path(src).resolve()):
+            die("输出与输入同名，请用 --out 指定其他目录")
+        try:
+            cues = read_srt(a.retime_srt)
+            fast = write_srt(cues, dest, src, None, local=True, strict=True)
+        except (OSError, RuntimeError, ValueError) as exc:
+            die(str(exc))
+        print(f"完成：{dest}（{len(cues)} 条，{fast} 条超过每秒 {SRT_MAX_CPS} 字）")
+        return
     diarize = not a.no_diarization
     if a.speakers is not None and not 2 <= a.speakers <= 100:
         die("--speakers 需在 2 到 100 之间")
@@ -367,7 +461,7 @@ def main():
         json.dump(result, f, ensure_ascii=False, indent=1)
 
     print("4/4 生成文件 …", flush=True)
-    st = write_outputs(result, outd, stem, a.title or stem, src, dur, diarize)
+    st = write_outputs(result, outd, stem, a.title or stem, src, dur, diarize, not a.no_local_align)
     print(f"完成：{outd}")
     print(f"  {stem}-逐字稿.md   {st['sentences']} 句，{st['chars']} 字，说话人 {st['speakers'] if diarize else '未区分'}")
     print(f"  {stem}.srt         {st['cues']} 条字幕" +
